@@ -467,7 +467,7 @@ PROJECT_QUERY = """query($owner:String!, $number:Int!) {
 }"""
 ITEMS_QUERY = """query($id:ID!, $cursor:String) {
   node(id:$id) { ... on ProjectV2 { items(first:100, after:$cursor) {
-    nodes { id isArchived updatedAt content {
+    nodes { id isArchived createdAt updatedAt content {
       ... on DraftIssue { id title body }
       ... on PullRequest { id title url }
       ... on Issue { id title url }
@@ -540,7 +540,17 @@ class Project:
         # items defaults to NOT_ARCHIVED. Also ignore archived rows defensively:
         # terminal findings without a visible item are ignored by upsert below.
         visible = [i for i in self.items if not i.get("isArchived")]
-        self.managed = {managed_key(i): i for i in visible if managed_key(i)}
+        # One card per monitor ID. Later copies (e.g. from overlapping runs) are archived.
+        groups = {}
+        for item in visible:
+            key = managed_key(item)
+            if key:
+                groups.setdefault(key, []).append(item)
+        self.managed, self.duplicates = {}, []
+        for key, group in groups.items():
+            group.sort(key=lambda i: (i.get("createdAt") or "", i["id"]))
+            self.managed[key] = group[0]
+            self.duplicates += group[1:]
         self.content_ids = {i["content"]["id"] for i in visible if i.get("content")}
         self.changed_items = set()
 
@@ -758,6 +768,17 @@ def health_finding(states, findings, history, completed_at, repo_count, excluded
     return Finding(HEALTH_KEY, "", HEALTH_KIND, "Security monitoring — health", body, state=ACTIVE)
 
 
+def other_runs(api, workflow, own_run_id=""):
+    """Runs of the monitor workflow that are queued or running, other than this one."""
+    owner_repo, _, file_name = workflow.rpartition("/")
+    found = []
+    for status in ("in_progress", "queued"):
+        data = api.call(f"repos/{owner_repo}/actions/workflows/{file_name}/runs?" +
+                        urlencode({"status": status, "per_page": 20}))
+        found += [run for run in records(data["workflow_runs"]) if str(run.get("id")) != str(own_run_id)]
+    return found
+
+
 def latest_release(api, repo):
     try:
         release = api.call(f"repos/{repo['full_name']}/releases/latest")
@@ -814,6 +835,7 @@ def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_
     excluded_repos = {name.lower() for name in excluded_repos}
     unsupported_sources = {name.lower() for name in unsupported_sources}
     project = Project(api, owner, number, apply, app_cards)
+    duplicates = project.archive_items(project.duplicates) if project.duplicates else 0
     health_item = project.managed.get(HEALTH_KEY, {})
     history = source_history((health_item.get("content") or {}).get("body", ""))
     states = {}
@@ -919,7 +941,8 @@ def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_
     print(json.dumps({"mode": "apply" if apply else "preview", "repositories": len(repos),
                       "items": dict(counts), "sources": dict(Counter(s.state for s in states.values())),
                       "unverified_findings": unverified, "excluded_repositories": len(excluded_repos),
-                      "status_update_read_failed": status_read_failed, "archived": archived}))
+                      "status_update_read_failed": status_read_failed, "archived": archived,
+                      "duplicates_archived": duplicates}))
 
 
 def main():
@@ -929,13 +952,26 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Write to Project; default is read-only preview")
     parser.add_argument("--exclude-repo", action="append", default=[], metavar="OWNER/REPO",
                         help="Exclude a repository without dismissing its alerts; may be repeated")
+    parser.add_argument("--local-apply", action="store_true",
+                        help="Allow --apply outside GitHub Actions when no monitor run is queued or running")
+    parser.add_argument("--workflow", default="ajsem1337/github-automation/security-project.yml",
+                        metavar="OWNER/REPO/FILE", help="The scheduled monitor workflow, checked before a local --apply")
     parser.add_argument("--app-cards", action="store_true",
                         help="Keep one overview card per repository (version, CI, updates, alerts)")
     parser.add_argument("--unsupported-source", action="append", default=[], metavar="SOURCE_ID",
                         help="Report an unreadable source as unsupported, e.g. OWNER/REPO:code-scanning-alerts; may be repeated")
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("GH_TOKEN"):
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    if in_actions and not os.environ.get("GH_TOKEN"):
         raise RuntimeError("Add the SECURITY_PROJECT_TOKEN secret in the repository Actions settings.")
+    if args.apply and not in_actions:
+        # In Actions the workflow's concurrency group serializes runs. A local run is
+        # invisible to it, so it is refused unless asked for and nothing else is running.
+        if not args.local_apply:
+            raise RuntimeError("Run the workflow instead (gh workflow run security-project.yml), "
+                               "or add --local-apply to write from this machine.")
+        if other_runs(GitHub(), args.workflow):
+            raise RuntimeError("A monitor workflow run is queued or running; no changes made.")
     synchronize(GitHub(), args.owner, args.project, args.apply, args.exclude_repo, args.unsupported_source,
                 args.app_cards)
 

@@ -13,7 +13,7 @@ from security_project_sync import (
     failed_source, health_finding, reusable_only, source_history, synchronize,
     AT_RISK, CLOSED, COMPLETE, FIELDS, HEALTH_KEY, MERGED, OFF_TRACK, ON_TRACK,
     STATUS_MARKER, STATUS_UPDATES_QUERY, overall_status,
-    APP_FIELDS, app_finding, latest_release, open_count_text,
+    APP_FIELDS, app_finding, latest_release, open_count_text, other_runs, main,
 )
 
 
@@ -30,6 +30,14 @@ def project_with_items(items=(), apply=True):
     project.setup()
     api.gql.reset_mock(side_effect=True)
     api.gql.return_value = {}
+    return project
+
+
+def mock_project():
+    """A Project stand-in for synchronize(): no duplicate cards unless a test adds some."""
+    project = Mock()
+    project.duplicates = []
+    project.archive_items.side_effect = len
     return project
 
 
@@ -97,7 +105,7 @@ class SecurityTests(unittest.TestCase):
                                    "archived": False, "disabled": False}]
         old = {"Repozytorium": "o/private", "Stan źródła": OPEN, "Typ": "Sekrety"}
         item = {"fieldValues": {"nodes": [{"text": value, "field": {"name": name}} for name, value in old.items()]}}
-        project = Mock()
+        project = mock_project()
         project.archive_completed.return_value = 0
         project.update_status.return_value = True
         project.managed = {"secret-scanning:o/private:8": item}
@@ -134,7 +142,7 @@ class SecurityTests(unittest.TestCase):
         item = {"fieldValues": {"nodes": [
             {"text": value, "field": {"name": name}} for name, value in old.items()
         ]}}
-        project = Mock()
+        project = mock_project()
         project.archive_completed.return_value = 0
         project.update_status.return_value = True
         project.managed = {
@@ -227,7 +235,7 @@ class SourceStateTests(unittest.TestCase):
         return api
 
     def sync(self, api, managed=None):
-        project = Mock()
+        project = mock_project()
         project.archive_completed.return_value = 0
         project.update_status.return_value = True
         project.managed = dict(managed or {})
@@ -351,7 +359,7 @@ class SourceStateTests(unittest.TestCase):
         api.pages.side_effect = lambda endpoint, **params: (
             [self.repo()] if endpoint == "user/repos" else
             (_ for _ in ()).throw(APIError("403")) if "code-scanning" in endpoint else [])
-        project = Mock()
+        project = mock_project()
         project.managed = {}
         project.upsert.return_value = "updated"
         project.archive_completed.return_value = 0
@@ -367,7 +375,7 @@ class SourceStateTests(unittest.TestCase):
 
     def test_readable_unsupported_source_is_ok(self):
         api = self.api()
-        project = Mock()
+        project = mock_project()
         project.managed = {}
         project.upsert.return_value = "updated"
         project.archive_completed.return_value = 0
@@ -489,7 +497,7 @@ class SourceStateTests(unittest.TestCase):
 
     def test_no_health_write_after_failed_finding_write(self):
         api = self.api([self.workflow()])
-        project = Mock()
+        project = mock_project()
         project.archive_completed.return_value = 0
         project.update_status.return_value = True
         project.managed = {}
@@ -765,7 +773,7 @@ class PresentationSyncTests(unittest.TestCase):
             with self.subTest(failed_health=failed_health):
                 api = Mock()
                 api.pages.return_value = []
-                project = Mock()
+                project = mock_project()
                 project.managed = {}
                 project.archive_completed.return_value = 0
                 project.update_status.return_value = True
@@ -1093,7 +1101,7 @@ class ApplicationCardTests(unittest.TestCase):
         api = Mock()
         repo = {"full_name": "o/app", "owner": {"login": "o"}, "archived": False, "disabled": False}
         api.pages.side_effect = (lambda endpoint, **params: [repo]) if discovery_ok else APIError("503")
-        project = Mock()
+        project = mock_project()
         project.managed = {"app:o/gone": {"id": "gone"}, "app:o/app": {"id": "kept"}}
         project.upsert.return_value = "updated"
         project.archive_completed.return_value = 0
@@ -1110,9 +1118,87 @@ class ApplicationCardTests(unittest.TestCase):
         project, log = self.sync_with_cards()
         keys = [c.args[0].key for c in project.upsert.call_args_list]
         self.assertEqual(keys, ["app:o/app", "monitor:health"])
-        project.archive_items.assert_called_once_with([{"id": "gone"}])
+        project.archive_items.assert_called_with([{"id": "gone"}])
         self.assertEqual(log["archived"], 1)
 
     def test_failed_discovery_never_archives_cards(self):
         project, _ = self.sync_with_cards(discovery_ok=False)
         project.archive_items.assert_not_called()
+
+
+class ConcurrencyTests(unittest.TestCase):
+    @staticmethod
+    def card(item_id, created, key="workflow:o/r:1"):
+        finding = Finding(key, "o/r", "Automation failure", "t", "b")
+        return {"id": item_id, "isArchived": False, "createdAt": created, "updatedAt": created,
+                "content": {"id": "d" + item_id, "title": "t", "body": finding.draft_body()},
+                "fieldValues": {"nodes": [{"text": key, "field": {"name": "ID monitora"}}]}}
+
+    def test_overlapping_runs_leave_one_card_and_archive_later_copies(self):
+        items = [self.card("late", "2026-12-10T17:22:25Z"), self.card("first", "2026-12-10T17:22:05Z"),
+                 self.card("other", "2026-12-01T00:00:00Z", key="pr:o/r:2")]
+        project = project_with_items(items)
+        self.assertEqual(project.managed["workflow:o/r:1"]["id"], "first")
+        self.assertEqual([i["id"] for i in project.duplicates], ["late"])
+        self.assertEqual(project.archive_items(project.duplicates), 1)
+        archived = [c.kwargs["input"]["itemId"] for c in project.api.gql.call_args_list]
+        self.assertEqual(archived, ["late"])
+
+    def test_preview_counts_duplicates_without_archiving(self):
+        project = project_with_items([self.card("a", "1"), self.card("b", "2")], apply=False)
+        self.assertEqual(project.archive_items(project.duplicates), 1)
+        project.api.gql.assert_not_called()
+
+    def test_sync_archives_duplicates_before_writing_and_logs_them(self):
+        api = Mock()
+        api.pages.return_value = []
+        project = mock_project()
+        project.managed, project.duplicates = {}, [{"id": "late"}]
+        project.archive_items.side_effect = len
+        project.archive_completed.return_value = 0
+        project.update_status.return_value = True
+        project.upsert.return_value = "updated"
+        with patch("security_project_sync.Project", return_value=project), patch("builtins.print") as log:
+            synchronize(api, "o", 1, True)
+        self.assertEqual(project.method_calls[0], unittest.mock.call.archive_items([{"id": "late"}]))
+        self.assertEqual(json.loads(log.call_args.args[0])["duplicates_archived"], 1)
+
+    def test_other_runs_ignore_this_run(self):
+        api = Mock()
+        api.call.side_effect = [{"workflow_runs": [{"id": 7}, {"id": 8}]}, {"workflow_runs": [{"id": 9}]}]
+        runs = other_runs(api, "o/automation/monitor.yml", own_run_id="7")
+        self.assertEqual([r["id"] for r in runs], [8, 9])
+        endpoints = [c.args[0] for c in api.call.call_args_list]
+        self.assertTrue(all(e.startswith("repos/o/automation/actions/workflows/monitor.yml/runs?") for e in endpoints))
+        self.assertEqual([parse_qs(urlsplit(e).query)["status"] for e in endpoints], [["in_progress"], ["queued"]])
+
+    def run_main(self, argv, env, running=()):
+        with patch("sys.argv", ["sync"] + argv), patch.dict("os.environ", env, clear=True), \
+                patch("security_project_sync.other_runs", return_value=list(running)) as check, \
+                patch("security_project_sync.synchronize") as sync, patch("security_project_sync.GitHub"):
+            try:
+                main()
+                error = None
+            except RuntimeError as exc:
+                error = str(exc)
+        return error, sync, check
+
+    def test_local_apply_needs_the_flag_and_no_running_workflow(self):
+        error, sync, _ = self.run_main(["--apply"], {})
+        self.assertIn("gh workflow run", error)
+        sync.assert_not_called()
+        error, sync, _ = self.run_main(["--apply", "--local-apply"], {}, running=[{"id": 1}])
+        self.assertIn("queued or running", error)
+        sync.assert_not_called()
+        error, sync, check = self.run_main(["--apply", "--local-apply"], {})
+        self.assertIsNone(error)
+        sync.assert_called_once()
+        check.assert_called_once()
+
+    def test_actions_and_preview_runs_skip_the_local_guard(self):
+        for argv, env in ((["--apply"], {"GITHUB_ACTIONS": "true", "GH_TOKEN": "x"}), ([], {})):
+            with self.subTest(argv=argv):
+                error, sync, check = self.run_main(argv, env)
+                self.assertIsNone(error)
+                sync.assert_called_once()
+                check.assert_not_called()
