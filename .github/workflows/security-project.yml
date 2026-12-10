@@ -26,11 +26,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.SECURITY_PROJECT_TOKEN }}
         run: >-
-          python3 automation/security_project_sync.py --owner ajsem1337 --project 1 --apply
+          python3 automation/security_project_sync.py --owner ajsem1337 --project 1 --apply --app-cards
           --exclude-repo ajsem1337/community-plugins
           --exclude-repo ajsem1337/system-health
-          --unsupported-source ajsem1337/ajsem1337:dependabot-prs
           --unsupported-source ajsem1337/obs-setup:code-scanning-alerts
           --unsupported-source ajsem1337/obs-setup:secret-scanning-alerts
           --unsupported-source ajsem1337/webapp:code-scanning-alerts
           --unsupported-source ajsem1337/webapp:secret-scanning-alerts
+          --unsupported-source ajsem1337/rebox:code-scanning-alerts
+          --unsupported-source ajsem1337/rebox:dependabot-alerts
+          --unsupported-source ajsem1337/wine-cachyos:code-scanning-alerts
+          --unsupported-source ajsem1337/wine-cachyos:dependabot-alerts

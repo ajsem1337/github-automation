@@ -13,6 +13,7 @@ from security_project_sync import (
     failed_source, health_finding, reusable_only, source_history, synchronize,
     AT_RISK, CLOSED, COMPLETE, FIELDS, HEALTH_KEY, MERGED, OFF_TRACK, ON_TRACK,
     STATUS_MARKER, STATUS_UPDATES_QUERY, overall_status,
+    APP_FIELDS, app_finding, latest_release, open_count_text,
 )
 
 
@@ -94,7 +95,7 @@ class SecurityTests(unittest.TestCase):
         api = Mock()
         api.pages.return_value = [{"full_name": "o/private", "owner": {"login": "o"},
                                    "archived": False, "disabled": False}]
-        old = {"Repozytorium": "o/private", "Stan źródła": OPEN, "Typ zgłoszenia": "Sekrety"}
+        old = {"Repozytorium": "o/private", "Stan źródła": OPEN, "Typ": "Sekrety"}
         item = {"fieldValues": {"nodes": [{"text": value, "field": {"name": name}} for name, value in old.items()]}}
         project = Mock()
         project.archive_completed.return_value = 0
@@ -307,8 +308,8 @@ class SourceStateTests(unittest.TestCase):
         api.call.return_value = {"workflow_runs": []}
         project, health, _ = self.sync(api, {"workflow:o/private:1": self.item()})
         project.upsert.assert_called_once()
-        # Runs read plus the workflow file check for reusable workflows.
-        self.assertEqual(api.call.call_count, 2)
+        # Branch runs, the reusable-workflow file check and the tag/release run search.
+        self.assertEqual(api.call.call_count, 3)
         self.assertIn("no_qualifying_run", health.body)
 
     @staticmethod
@@ -893,3 +894,225 @@ class RetryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowScopeTests(unittest.TestCase):
+    repo = staticmethod(SourceStateTests.repo)
+    workflow = staticmethod(SourceStateTests.workflow)
+
+    def runs_api(self, runs, tags=("v1.0.0",)):
+        api = Mock()
+
+        def call(endpoint):
+            if "/git/ref/tags/" in endpoint:
+                ref = endpoint.rsplit("/", 1)[1]
+                if ref in tags:
+                    return {"ref": f"refs/tags/{ref}"}
+                raise APIError("404")
+            if "/contents/" in endpoint:
+                return {"content": base64.b64encode(b"on:\n  push:\n    tags: ['v*']\n").decode()}
+            query = parse_qs(urlsplit(endpoint).query)
+            return {"workflow_runs": [] if "branch" in query else list(runs)}
+        api.call.side_effect = call
+        return api
+
+    @staticmethod
+    def make_run(conclusion="success", event="push", head="v1.0.0"):
+        return {"conclusion": conclusion, "event": event, "head_branch": head,
+                "html_url": "https://github.com/o/private/actions/runs/2"}
+
+    def test_release_workflow_uses_its_tag_run(self):
+        for conclusion, state in (("success", DONE), ("failure", OPEN)):
+            with self.subTest(conclusion=conclusion):
+                api = self.runs_api([self.make_run(conclusion)])
+                finding, source = collect_workflow(api, self.repo(), self.workflow())
+                self.assertEqual((finding.state, source.state, source.reason), (state, "ok", "tag_or_release_run"))
+
+    def test_published_release_event_counts(self):
+        api = self.runs_api([self.make_run(event="release", head="main")], tags=())
+        finding, source = collect_workflow(api, self.repo(), self.workflow())
+        self.assertEqual((finding.state, source.state), (DONE, "ok"))
+
+    def test_feature_branch_runs_never_count(self):
+        api = self.runs_api([self.make_run(head="feature/x"), self.make_run("cancelled")])
+        finding, source = collect_workflow(api, self.repo(), self.workflow())
+        self.assertIsNone(finding)
+        self.assertEqual((source.state, source.reason), ("degraded", "no_qualifying_run"))
+
+    def test_retired_default_codeql_setup_closes_its_finding(self):
+        api = Mock()
+        api.call.return_value = {"state": "not-configured"}
+        workflow = self.workflow(path="dynamic/github-code-scanning/codeql")
+        finding, source = collect_workflow(api, self.repo(), workflow)
+        self.assertEqual((finding.state, source.state, source.reason), (CLOSED, "ok", "default_setup_disabled"))
+        api.call.assert_called_once_with("repos/o/private/code-scanning/default-setup")
+
+    def test_configured_default_setup_is_judged_by_its_runs(self):
+        api = Mock()
+        api.call.side_effect = [{"state": "configured"},
+                                {"workflow_runs": [{"conclusion": "failure", "html_url": "u"}]}]
+        finding, source = collect_workflow(api, self.repo(), self.workflow(path="dynamic/github-code-scanning/codeql"))
+        self.assertEqual((finding.state, source.state), (OPEN, "ok"))
+
+    def test_disabled_pull_requests_are_unsupported_without_a_read(self):
+        api = SourceStateTests().api()
+        repo = dict(self.repo(), has_pull_requests=False)
+        _, states = collect_repo(api, repo)
+        by_source = {s.source_id: s for s in states}
+        self.assertEqual((by_source["o/private:dependabot-prs"].state, by_source["o/private:dependabot-prs"].reason),
+                         ("unsupported", "pull_requests_disabled"))
+        self.assertNotIn("repos/o/private/pulls", [c.args[0] for c in api.pages.call_args_list])
+
+
+def select_project(field_type="SINGLE_SELECT", options=("Wysoka",)):
+    api = Mock()
+    fields = [{"id": name, "name": name, "dataType": "TEXT"} for name in FIELDS + APP_FIELDS]
+    fields = [dict(f, dataType=field_type, options=[{"id": "opt-" + o, "name": o, "color": "RED", "description": ""}
+                                                     for o in options]) if f["name"] == "Ważność" else f
+              for f in fields]
+    fields.append({"id": "status", "name": "Status", "dataType": "SINGLE_SELECT", "options": [
+        {"id": value, "name": value} for value in ("Do zrobienia", "W trakcie", COMPLETE)]})
+    api.gql.side_effect = [
+        {"user": {"projectV2": {"id": "project", "public": False, "fields": {"nodes": fields}}}},
+        {"node": {"items": {"nodes": [], "pageInfo": {"hasNextPage": False}}}},
+    ]
+    project = Project(api, "o", 1, True, app_cards=True)
+    project.setup()
+    api.gql.reset_mock(side_effect=True)
+    return project
+
+
+class SingleSelectTests(unittest.TestCase):
+    def test_existing_option_is_used_by_id(self):
+        project = select_project()
+        project.api.gql.return_value = {"addProjectV2DraftIssue": {"projectItem": {"id": "item", "content": {}}}}
+        project.upsert(Finding("code-scanning:o/r:1", "o/r", "CodeQL / code scanning", "t", "b", severity="Wysoka"))
+        values = [c.kwargs["input"]["value"] for c in project.api.gql.call_args_list
+                  if c.kwargs.get("input", {}).get("fieldId") == "Ważność"]
+        self.assertEqual(values, [{"singleSelectOptionId": "opt-Wysoka"}])
+
+    def test_missing_option_is_added_keeping_existing_ids(self):
+        project = select_project()
+        updated = {"id": "Ważność", "name": "Ważność", "dataType": "SINGLE_SELECT", "options": [
+            {"id": "opt-Wysoka", "name": "Wysoka"}, {"id": "new", "name": "Niska"}]}
+        project.api.gql.return_value = {"updateProjectV2Field": {"projectV2Field": updated}}
+        self.assertEqual(project.option_id("Ważność", "Niska"), "new")
+        sent = project.api.gql.call_args.kwargs["input"]["singleSelectOptions"]
+        self.assertEqual(sent[0], {"id": "opt-Wysoka", "name": "Wysoka", "color": "RED", "description": ""})
+        self.assertEqual(sent[1]["name"], "Niska")
+        self.assertNotIn("id", sent[1])
+        self.assertEqual(project.option_id("Ważność", "Niska"), "new")
+        self.assertEqual(project.api.gql.call_count, 1)
+
+    def test_empty_value_clears_only_a_set_select(self):
+        project = select_project()
+        card = app_finding({"full_name": "o/r"}, "v1", [], {})
+        item = {"id": "item", "content": {"id": "draft", "title": card.title, "body": card.draft_body()},
+                "fieldValues": {"nodes": [{"name": "Wysoka", "field": {"name": "Ważność"}}]}}
+        project.managed = {card.key: item}
+        project.upsert(card)
+        mutations = [c.args[0] for c in project.api.gql.call_args_list]
+        self.assertEqual(sum("clearProjectV2ItemFieldValue" in m for m in mutations), 1)
+        project.api.gql.reset_mock()
+        item["fieldValues"]["nodes"] = []
+        project.managed = {card.key: item}
+        project.upsert(card)
+        self.assertFalse(any("clearProjectV2ItemFieldValue" in c.args[0] for c in project.api.gql.call_args_list))
+
+    def test_application_cards_never_get_a_board_status(self):
+        project = select_project()
+        project.api.gql.return_value = {"addProjectV2DraftIssue": {"projectItem": {"id": "item", "content": {}}}}
+        project.upsert(app_finding({"full_name": "o/r"}, "v1", [], {}))
+        fields = {c.kwargs["input"].get("fieldId") for c in project.api.gql.call_args_list}
+        self.assertNotIn("status", fields)
+        self.assertTrue(set(APP_FIELDS) <= fields)
+
+    def test_wrong_type_and_unmigrated_name_stop_before_writes(self):
+        for case in ("type", "legacy"):
+            with self.subTest(case=case):
+                api = Mock()
+                fields = [{"id": n, "name": n, "dataType": "NUMBER" if case == "type" and n == "Typ" else "TEXT"}
+                          for n in FIELDS]
+                if case == "legacy":
+                    fields.append({"id": "old", "name": "Typ zgłoszenia", "dataType": "TEXT"})
+                fields.append({"id": "status", "name": "Status", "options": [
+                    {"id": v, "name": v} for v in ("Do zrobienia", "W trakcie", COMPLETE)]})
+                api.gql.side_effect = [
+                    {"user": {"projectV2": {"id": "p", "public": False, "fields": {"nodes": fields}}}},
+                    {"node": {"items": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}]
+                project = Project(api, "o", 1, True)
+                with self.assertRaises(RuntimeError):
+                    project.setup()
+                self.assertEqual(api.gql.call_count, 2)
+
+
+class ApplicationCardTests(unittest.TestCase):
+    repo = {"full_name": "o/app", "html_url": "https://github.com/o/app", "description": "Tool",
+            "default_branch": "main", "private": True, "fork": False}
+
+    @staticmethod
+    def wf(number, state, name="Tests"):
+        return Finding(f"workflow:o/app:{number}", "o/app", "Automation failure",
+                       f"[app] Workflow: {name}", "", state)
+
+    def test_fields_summarise_workflows_updates_and_alerts(self):
+        findings = [self.wf(1, DONE), self.wf(2, OPEN, "CodeQL"), self.wf(3, CLOSED, "Retired"),
+                    Finding("pr:o/app:4", "o/app", "Dependabot PR", "", ""),
+                    Finding("dependabot:o/app:5", "o/app", "Dependabot alert", "", ""),
+                    Finding("dependabot:o/other:6", "o/other", "Dependabot alert", "", "")]
+        states = {s.source_id: s for s in (SourceState("o/app:dependabot-prs"),
+                                           SourceState("o/app:dependabot-alerts"))}
+        card = app_finding(self.repo, "v2.0.0 (2026-12-10)", findings, states)
+        self.assertEqual(card.extra, {"Wersja": "v2.0.0 (2026-12-10)", "CI": "❌ CodeQL",
+                                      "Aktualizacje": "1", "Alerty": "1"})
+        self.assertEqual((card.key, card.title, card.kind, card.managed_status), ("app:o/app", "app", "Aplikacja", False))
+        self.assertIn("https://github.com/o/app/releases", card.body)
+        self.assertIn("prywatne", card.body)
+
+    def test_unknown_and_unsupported_sources_are_not_shown_as_zero(self):
+        states = {s.source_id: s for s in (
+            SourceState("o/app:workflow:9", "degraded", "no_qualifying_run"),
+            SourceState("o/app:dependabot-prs", "unsupported", "pull_requests_disabled"),
+            SourceState("o/app:code-scanning-alerts", "unavailable", "http_403"),
+            SourceState("o/app:dependabot-alerts"))}
+        card = app_finding(self.repo, "—", [self.wf(1, DONE)], states)
+        self.assertEqual((card.extra["CI"], card.extra["Aktualizacje"], card.extra["Alerty"]), ("⚠️ 1/2", "n/d", "?"))
+        self.assertEqual(app_finding(self.repo, "—", [], {}).extra["CI"], "—")
+        self.assertEqual(open_count_text(2, [SourceState("x", "degraded")]), "2?")
+        self.assertEqual(open_count_text(0, [SourceState("x"), SourceState("y", "unsupported")]), "0 (+1 n/d)")
+
+    def test_latest_release_text(self):
+        api = Mock()
+        api.call.return_value = {"tag_name": "v1.2.0", "published_at": "2026-12-08T10:00:00Z"}
+        self.assertEqual(latest_release(api, self.repo), "v1.2.0 (2026-12-08)")
+        for error, text in ((APIError("404"), "—"), (APIError("503"), "?")):
+            api.call.side_effect = error
+            self.assertEqual(latest_release(api, self.repo), text)
+
+    def sync_with_cards(self, discovery_ok=True):
+        api = Mock()
+        repo = {"full_name": "o/app", "owner": {"login": "o"}, "archived": False, "disabled": False}
+        api.pages.side_effect = (lambda endpoint, **params: [repo]) if discovery_ok else APIError("503")
+        project = Mock()
+        project.managed = {"app:o/gone": {"id": "gone"}, "app:o/app": {"id": "kept"}}
+        project.upsert.return_value = "updated"
+        project.archive_completed.return_value = 0
+        project.archive_items.side_effect = len
+        project.update_status.return_value = True
+        with patch("security_project_sync.Project", return_value=project), \
+                patch("security_project_sync.collect_repo", return_value=([], [])), \
+                patch("security_project_sync.latest_release", return_value="v1"), \
+                patch("builtins.print") as log:
+            synchronize(api, "o", 1, True, app_cards=True)
+        return project, json.loads(log.call_args.args[0])
+
+    def test_sync_writes_one_card_per_repository_and_archives_stale_cards(self):
+        project, log = self.sync_with_cards()
+        keys = [c.args[0].key for c in project.upsert.call_args_list]
+        self.assertEqual(keys, ["app:o/app", "monitor:health"])
+        project.archive_items.assert_called_once_with([{"id": "gone"}])
+        self.assertEqual(log["archived"], 1)
+
+    def test_failed_discovery_never_archives_cards(self):
+        project, _ = self.sync_with_cards(discovery_ok=False)
+        project.archive_items.assert_not_called()
