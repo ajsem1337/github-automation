@@ -81,7 +81,7 @@ enabled; their workflows, Dependabot PRs and secret scanning stay monitored.
 The workflow's concurrency group lets only one sync run at a time. A run started
 outside GitHub Actions is invisible to that group, so `--apply` on a local machine
 is refused unless `--local-apply` is given, and even then only when no run of the
-monitor workflow (`--workflow`) is queued or running. Start syncs with
+monitor workflow is queued or running. Start syncs with
 `gh workflow run security-project.yml` instead.
 
 Each sync keeps one card per monitor ID: when overlapping writes left copies, the
