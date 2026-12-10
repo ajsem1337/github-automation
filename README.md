@@ -29,6 +29,12 @@ owner-marked `unsupported`. Existing open
 findings from non-ok sources are counted as unverified and retain their state.
 Each workflow is checked independently across at most three pages of 100
 completed runs, on the default branch (any branch for GitHub dynamic scans).
+A workflow with no default-branch runs is judged by its latest run for a tag or a
+published release (release and packaging workflows); runs on other branches never
+count. When the CodeQL default setup is turned off, its dynamic workflow no longer
+runs, so its finding is closed with that reason instead of staying open.
+Repositories with pull requests switched off report Dependabot PRs as
+`unsupported` (`pull_requests_disabled`) without a manual flag.
 Cancelled, skipped and neutral runs are skipped; an unknown or missing conclusion
 preserves the finding. Only explicit success resolves a workflow finding.
 Exhausted history, disabled workflows and workflows absent from inventory preserve
@@ -68,7 +74,28 @@ plugins, and the deleted `ajsem1337/system-health` repository, whose last findin
 stay in the Project unchanged. The owner's `ajsem1337/system-menu` repository
 remains monitored. Code and secret scanning in the private `obs-setup` and
 `webapp` repositories, and Dependabot PRs in the profile repository (pull
-requests disabled), are marked unsupported.
+requests disabled), are marked unsupported. Code scanning and Dependabot alerts
+are also marked unsupported for the upstream forks `ajsem1337/rebox` and
+`ajsem1337/wine-cachyos`, where neither is enabled; their workflows, Dependabot
+PRs and secret scanning stay monitored.
+
+## Application cards
+
+With `--app-cards`, the monitor keeps one card per monitored repository (`Typ` =
+`Aplikacja`, no board status). Its fields are refreshed on every sync:
+
+| Field | Content |
+| --- | --- |
+| `Wersja` | latest published release and its date, `—` without releases |
+| `CI` | `✅ ok/total` workflows, `❌` failing workflow names, `⚠️` when some have no qualifying run |
+| `Aktualizacje` | open Dependabot PRs |
+| `Alerty` | open code scanning, Dependabot and secret scanning alerts |
+
+Counts show `?` when a source could not be read and `n/d` when it is unsupported;
+`(+N n/d)` marks sources that are unsupported next to ones that were read. The card
+body links the repository, releases, Actions and Security pages. Cards of
+repositories that stop being monitored are archived, but only after a successful
+repository discovery.
 
 ## Private repositories
 
@@ -99,9 +126,14 @@ resolved, closed or merged, or it has no board status. The source-state values a
 (open), `Aktywny` (active), `Rozwiązane` (resolved), `Zamknięte` (closed) and
 `Scalone` (merged).
 
-The text fields also retain their exact names: `ID monitora` (monitor ID),
-`Repozytorium` (repository), `Typ zgłoszenia` (finding type), `Stan źródła`
-(source state) and `Ważność` (severity).
+The monitor fields keep their exact names: `ID monitora` (monitor ID, text),
+`Repozytorium` (repository), `Typ` (finding type), `Stan źródła` (source state),
+`Ważność` (severity), and for application cards `Wersja`, `CI`, `Aktualizacje`
+and `Alerty` (text). `Repozytorium`, `Typ`, `Stan źródła` and `Ważność` may be text
+or single select fields; for a single select field the monitor adds a missing
+option and always sends the existing option IDs, because options sent without
+their IDs are recreated and their item values lost. A field still named
+`Typ zgłoszenia` stops the sync until it is renamed.
 
 ---
 

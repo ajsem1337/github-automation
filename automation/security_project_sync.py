@@ -132,7 +132,14 @@ class GitHub:
 
 # Live Project field names and option/state values must keep their exact Polish spelling.
 MONITOR_ID_FIELD, REPO_FIELD, KIND_FIELD, SOURCE_STATE_FIELD, SEVERITY_FIELD = (
-    "ID monitora", "Repozytorium", "Typ zgłoszenia", "Stan źródła", "Ważność")
+    "ID monitora", "Repozytorium", "Typ", "Stan źródła", "Ważność")
+# Overview fields of the per-repository application cards.
+VERSION_FIELD, CI_FIELD, UPDATES_FIELD, ALERTS_FIELD = "Wersja", "CI", "Aktualizacje", "Alerty"
+APP_FIELDS = [VERSION_FIELD, CI_FIELD, UPDATES_FIELD, ALERTS_FIELD]
+# These may be single select fields (sortable, groupable); missing options are added.
+SELECT_FIELDS = {REPO_FIELD, KIND_FIELD, SOURCE_STATE_FIELD, SEVERITY_FIELD}
+# A renamed field must be migrated first; never create a duplicate next to it.
+LEGACY_FIELD_NAMES = {"Typ zgłoszenia": KIND_FIELD}
 STATUS_FIELD = "Status"
 TODO, IN_PROGRESS, COMPLETE = "Do zrobienia", "W trakcie", "Gotowe"
 OPEN = "Otwarte"
@@ -148,6 +155,8 @@ SOURCES = {"dependabot": "Dependabot alert", "code-scanning": "CodeQL / code sca
 BAD_CONCLUSIONS = {"failure", "timed_out", "action_required", "startup_failure", "stale"}
 IGNORED_CONCLUSIONS = {"cancelled", "skipped", "neutral"}
 HEALTH_KEY = "monitor:health"
+APP_KIND, HEALTH_KIND, WORKFLOW_KIND, PR_KIND = "Aplikacja", "Monitor health", "Automation failure", "Dependabot PR"
+DEFAULT_CODEQL_PATH = "dynamic/github-code-scanning/codeql"
 STATE_MARKER = "security-project-source-state:v1"
 STATUS_MARKER = "<!-- security-project-status:v1 -->"
 ON_TRACK, AT_RISK, OFF_TRACK = "ON_TRACK", "AT_RISK", "OFF_TRACK"
@@ -230,13 +239,16 @@ class Finding:
     state: str = OPEN
     severity: str = INFO
     content_id: str = ""
+    # Additional field values (application cards) and whether Status is managed.
+    extra: dict = field(default_factory=dict)
+    managed_status: bool = True
 
     def draft_body(self):
         # Marker permits recovery after a run interrupted before custom fields were saved.
         return self.body + f"\n\n<!-- security-project-monitor:v1 {self.key} -->"
 
     def fields(self):
-        return dict(zip(FIELDS, (self.key, self.repo, self.kind, self.state, self.severity)))
+        return dict(zip(FIELDS, (self.key, self.repo, self.kind, self.state, self.severity)), **self.extra)
 
 
 def alert_finding(repo, source, alert):
@@ -272,7 +284,7 @@ def alert_finding(repo, source, alert):
 
 def pull_finding(repo, pull):
     state = OPEN if pull["state"] == "open" else (MERGED if pull.get("merged_at") else CLOSED)
-    return Finding(f"pr:{repo}:{pull['number']}", repo, "Dependabot PR", "", "",
+    return Finding(f"pr:{repo}:{pull['number']}", repo, PR_KIND, "", "",
                    state, content_id=pull["node_id"])
 
 
@@ -280,7 +292,7 @@ def workflow_finding(repo, workflow, run):
     conclusion = run.get("conclusion")
     if conclusion not in BAD_CONCLUSIONS | {"success"}:
         return None
-    return Finding(f"workflow:{repo}:{workflow['id']}", repo, "Automation failure",
+    return Finding(f"workflow:{repo}:{workflow['id']}", repo, WORKFLOW_KIND,
                    f"[{repo.split('/')[-1]}] Workflow: {workflow['name']}",
                    f"Workflow: {workflow['name']}\n\nConclusion: {conclusion}\n\n"
                    f"Run: {run['html_url']}\n\n"
@@ -322,11 +334,53 @@ def is_reusable_workflow(api, repo, workflow):
         return False
 
 
+def default_setup_retired(api, repo, workflow):
+    """The default CodeQL setup was switched off; its old runs no longer say anything."""
+    if workflow["path"] != DEFAULT_CODEQL_PATH:
+        return False
+    try:
+        return api.call(f"repos/{repo['full_name']}/code-scanning/default-setup").get("state") == "not-configured"
+    except (APIError, AttributeError):
+        return False
+
+
+def retired_finding(repo, workflow):
+    name = repo["full_name"]
+    return Finding(f"workflow:{name}:{workflow['id']}", name, WORKFLOW_KIND,
+                   f"[{name.split('/')[-1]}] Workflow: {workflow['name']}",
+                   f"Workflow: {workflow['name']}\n\nCodeQL default setup is turned off, so this "
+                   "dynamic workflow no longer runs. Its earlier runs are not current.\n\n"
+                   f"Code scanning: https://github.com/{name}/security/code-scanning",
+                   CLOSED)
+
+
+def is_tag(api, repo, ref):
+    try:
+        return bool(ref) and api.call(f"repos/{repo['full_name']}/git/ref/tags/{ref}").get("ref") == f"refs/tags/{ref}"
+    except (APIError, AttributeError):
+        return False
+
+
+def tag_or_release_run(api, repo, workflow):
+    """Latest run of a workflow that only runs for tags or releases (no default-branch runs)."""
+    data = api.call(f"repos/{repo['full_name']}/actions/workflows/{workflow['id']}/runs?" +
+                    urlencode({"status": "completed", "per_page": 100}))
+    for run in records(data["workflow_runs"]):
+        if run.get("conclusion") in IGNORED_CONCLUSIONS:
+            continue
+        if run.get("event") == "release" or (
+                run.get("event") in {"push", "workflow_dispatch"} and is_tag(api, repo, run.get("head_branch"))):
+            return run
+    return None
+
+
 def collect_workflow(api, repo, workflow):
     name, workflow_id = repo["full_name"], workflow["id"]
     source_id = f"{name}:workflow:{workflow_id}"
     if workflow.get("state") != "active":
         return None, SourceState(source_id, "degraded", "workflow_disabled")
+    if default_setup_retired(api, repo, workflow):
+        return retired_finding(repo, workflow), SourceState(source_id, reason="default_setup_disabled")
     params = {"status": "completed", "per_page": 100}
     if not workflow["path"].startswith("dynamic/"):
         params["branch"] = repo["default_branch"]
@@ -343,6 +397,12 @@ def collect_workflow(api, repo, workflow):
         if len(runs) < 100:
             if page == 1 and not runs and is_reusable_workflow(api, repo, workflow):
                 return None, None
+            # Release workflows run for tags or published releases, never on the branch.
+            run = None if workflow["path"].startswith("dynamic/") else tag_or_release_run(api, repo, workflow)
+            if run is not None:
+                finding = workflow_finding(name, workflow, run)
+                if finding is not None:
+                    return finding, SourceState(source_id, reason="tag_or_release_run")
             return None, SourceState(source_id, "degraded", "no_qualifying_run")
     return None, SourceState(source_id, "degraded", "history_cap_exhausted")
 
@@ -352,9 +412,13 @@ def collect_repo(api, repo):
     found, states = [], []
     prefix = f"repos/{name}"
     try:
-        found.extend([pull_finding(name, pull) for pull in api.pages(prefix + "/pulls", state="open")
-                      if pull.get("user", {}).get("login") == "dependabot[bot]"])
-        states.append(SourceState(f"{name}:dependabot-prs"))
+        if repo.get("has_pull_requests") is False:
+            # Pull requests are switched off for the repository; Dependabot cannot open any.
+            states.append(SourceState(f"{name}:dependabot-prs", "unsupported", "pull_requests_disabled"))
+        else:
+            found.extend([pull_finding(name, pull) for pull in api.pages(prefix + "/pulls", state="open")
+                          if pull.get("user", {}).get("login") == "dependabot[bot]"])
+            states.append(SourceState(f"{name}:dependabot-prs"))
     except APIError as exc:
         states.append(failed_source(f"{name}:dependabot-prs", exc))
     except (KeyError, TypeError, ValueError):
@@ -397,7 +461,7 @@ PROJECT_QUERY = """query($owner:String!, $number:Int!) {
     id public title
     fields(first:100) { nodes {
       ... on ProjectV2Field { id name dataType }
-      ... on ProjectV2SingleSelectField { id name options { id name } }
+      ... on ProjectV2SingleSelectField { id name dataType options { id name color description } }
     } }
   } }
 }"""
@@ -458,8 +522,8 @@ def overall_status(states, open_count, unverified):
 
 
 class Project:
-    def __init__(self, api, owner, number, apply=False):
-        self.api, self.apply = api, apply
+    def __init__(self, api, owner, number, apply=False, app_cards=False):
+        self.api, self.apply, self.app_cards = api, apply, app_cards
         self.data = api.gql(PROJECT_QUERY, owner=owner, number=number)["user"]["projectV2"]
         if not self.data or self.data["public"]:
             raise RuntimeError("Monitoring requires an existing PRIVATE Project.")
@@ -485,9 +549,12 @@ class Project:
         self.status_options = {o["name"]: o["id"] for o in status.get("options", [])}
         if not {TODO, IN_PROGRESS, COMPLETE} <= self.status_options.keys():
             raise RuntimeError("Required Project status options are missing; no changes made.")
-        for name in FIELDS:
+        if any(old in self.fields for old in LEGACY_FIELD_NAMES):
+            raise RuntimeError("A monitor field still has its old name; migrate it first. No changes made.")
+        for name in FIELDS + (APP_FIELDS if self.app_cards else []):
             if name in self.fields:
-                if self.fields[name].get("dataType") != "TEXT":
+                allowed = {"TEXT", "SINGLE_SELECT"} if name in SELECT_FIELDS else {"TEXT"}
+                if self.fields[name].get("dataType") not in allowed:
                     raise RuntimeError("A monitor field has the wrong type; no changes made.")
             elif self.apply:
                 data = self.api.gql("""mutation($input:CreateProjectV2FieldInput!) {
@@ -505,7 +572,8 @@ class Project:
         old = item_values(item) if item else {}
         content = (item.get("content") or {}) if item else {}
         values = finding.fields()
-        values[STATUS_FIELD] = desired_status(old, finding.state)
+        if finding.managed_status:
+            values[STATUS_FIELD] = desired_status(old, finding.state)
         body_changed = (not finding.content_id and content.get("id") and
                         (content.get("title"), content.get("body")) != (finding.title, finding.draft_body()))
         if item and (body_changed or any(old.get(name) != value for name, value in values.items())):
@@ -536,7 +604,18 @@ class Project:
         for name, value in values.items():
             if old.get(name) == value:
                 continue
-            field_value = {"singleSelectOptionId": self.status_options[value]} if name == STATUS_FIELD else {"text": value}
+            if name == STATUS_FIELD:
+                field_value = {"singleSelectOptionId": self.status_options[value]}
+            elif self.fields[name].get("dataType") == "SINGLE_SELECT":
+                if not value:
+                    if old.get(name):
+                        self.api.gql("""mutation($input:ClearProjectV2ItemFieldValueInput!) {
+                          clearProjectV2ItemFieldValue(input:$input) { projectV2Item { id } }
+                        }""", input={"projectId": self.id, "itemId": item["id"], "fieldId": self.fields[name]["id"]})
+                    continue
+                field_value = {"singleSelectOptionId": self.option_id(name, value)}
+            else:
+                field_value = {"text": value}
             self.api.gql("""mutation($input:UpdateProjectV2ItemFieldValueInput!) {
               updateProjectV2ItemFieldValue(input:$input) { projectV2Item { id } }
             }""", input={"projectId": self.id, "itemId": item["id"],
@@ -545,6 +624,33 @@ class Project:
         if finding.content_id:
             self.content_ids.add(finding.content_id)
         return "created" if created else "updated"
+
+    def option_id(self, name, value):
+        """Option ID for a single select value; adds the option, keeping existing IDs and values."""
+        field_data = self.fields[name]
+        for option in field_data.get("options", []):
+            if option["name"] == value:
+                return option["id"]
+        # Options sent without their IDs are recreated and their item values lost.
+        options = [{"id": o["id"], "name": o["name"], "color": o.get("color") or "GRAY",
+                    "description": o.get("description") or ""} for o in field_data.get("options", [])]
+        options.append({"name": value, "color": "GRAY", "description": ""})
+        data = self.api.gql("""mutation($input:UpdateProjectV2FieldInput!) {
+          updateProjectV2Field(input:$input) { projectV2Field {
+            ... on ProjectV2SingleSelectField { id name dataType options { id name color description } }
+          } }
+        }""", input={"fieldId": field_data["id"], "singleSelectOptions": options})
+        self.fields[name] = data["updateProjectV2Field"]["projectV2Field"]
+        return next(o["id"] for o in self.fields[name]["options"] if o["name"] == value)
+
+    def archive_items(self, items):
+        if self.apply:
+            for item in items:
+                self.api.gql("""mutation($input:ArchiveProjectV2ItemInput!) {
+                  archiveProjectV2Item(input:$input) { item { id } }
+                }""", input={"projectId": self.id, "itemId": item["id"]})
+                item["isArchived"] = True
+        return len(items)
 
     def update_status(self, status, states, open_count, unverified):
         """Return False only when the latest status could not be read safely."""
@@ -636,9 +742,9 @@ def health_finding(states, findings, history, completed_at, repo_count, excluded
                        key=lambda s: s.source_id)
     lines += [f"- {SOURCE_ICONS[s.state]} `{s.source_id}` — {s.reason} — last success: "
               f"{s.last_success_at or 'unknown'}" for s in attention] or ["None."]
-    unsupported = sorted(s.source_id for s in states.values() if s.state == "unsupported")
+    unsupported = sorted((s for s in states.values() if s.state == "unsupported"), key=lambda s: s.source_id)
     if unsupported:
-        lines += ["", "## Unsupported", ""] + [f"- ➖ `{source_id}`" for source_id in unsupported]
+        lines += ["", "## Unsupported", ""] + [f"- ➖ `{s.source_id}` — {s.reason}" for s in unsupported]
     if excluded_repos:
         lines += ["", "## Excluded repositories", ""] + [f"- `{repo}`" for repo in sorted(excluded_repos)]
     lines += ["", "## Notes", "",
@@ -649,13 +755,65 @@ def health_finding(states, findings, history, completed_at, repo_count, excluded
               "- This health card does not require completion."]
     body = "\n".join(lines) + "\n"
     body += f"\n<!-- {STATE_MARKER}\n" + json.dumps(history, sort_keys=True) + "\n-->"
-    return Finding(HEALTH_KEY, "", "Monitor health", "Security monitoring — health", body, state=ACTIVE)
+    return Finding(HEALTH_KEY, "", HEALTH_KIND, "Security monitoring — health", body, state=ACTIVE)
 
 
-def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_sources=()):
+def latest_release(api, repo):
+    try:
+        release = api.call(f"repos/{repo['full_name']}/releases/latest")
+        return f"{release['tag_name']} ({release['published_at'][:10]})"
+    except APIError as exc:
+        return "—" if exc.status == "404" else "?"
+    except (KeyError, TypeError, AttributeError):
+        return "?"
+
+
+def open_count_text(count, sources):
+    """An open-item count, or why it is not known: n/d (unsupported) or ? (not read)."""
+    kinds = {s.state for s in sources}
+    if kinds and kinds == {"unsupported"}:
+        return "n/d"
+    if kinds & {"unavailable", "degraded"}:
+        return f"{count}?" if count else "?"
+    unsupported = sum(s.state == "unsupported" for s in sources)
+    return f"{count} (+{unsupported} n/d)" if unsupported else str(count)
+
+
+def app_finding(repo, version, findings, states):
+    """One overview card per monitored repository."""
+    name = repo["full_name"]
+    mine = [f for f in findings if f.repo == name]
+    own = [s for s in states.values() if s.source_id.startswith(name + ":")]
+    workflows = [f for f in mine if f.kind == WORKFLOW_KIND]
+    failing = sorted({f.title.split("Workflow: ", 1)[-1] for f in workflows if f.state == OPEN})
+    passing = sum(f.state == DONE for f in workflows)
+    unknown = sum(":workflow:" in s.source_id and s.state != "ok" for s in own)
+    if failing:
+        ci = "❌ " + ", ".join(failing)
+    elif unknown:
+        ci = f"⚠️ {passing}/{passing + unknown}"
+    else:
+        ci = f"✅ {passing}/{passing}" if passing else "—"
+    updates = open_count_text(sum(f.kind == PR_KIND and f.state == OPEN for f in mine),
+                              [s for s in own if s.source_id.endswith(":dependabot-prs")])
+    alerts = open_count_text(sum(f.kind in SOURCES.values() and f.state == OPEN for f in mine),
+                             [s for s in own if s.source_id.endswith("-alerts")])
+    url = repo.get("html_url") or f"https://github.com/{name}"
+    flags = [label for label, on in (("prywatne", repo.get("private")), ("fork", repo.get("fork"))) if on]
+    lines = ([repo["description"], ""] if repo.get("description") else []) + [
+        f"- Repozytorium: {url}", f"- Wydania: {url}/releases", f"- Actions: {url}/actions",
+        f"- Bezpieczeństwo: {url}/security",
+        f"- Gałąź główna: {repo.get('default_branch', '?')}" + (f" · {', '.join(flags)}" if flags else ""),
+        "", "Wersja, CI, Aktualizacje i Alerty odświeża monitor przy każdej synchronizacji."]
+    return Finding(f"app:{name}", name, APP_KIND, name.split("/")[-1], "\n".join(lines), state=ACTIVE,
+                   severity="", extra={VERSION_FIELD: version, CI_FIELD: ci, UPDATES_FIELD: updates,
+                                       ALERTS_FIELD: alerts}, managed_status=False)
+
+
+def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_sources=(), app_cards=False):
     excluded_repos = {name.lower() for name in excluded_repos}
     unsupported_sources = {name.lower() for name in unsupported_sources}
-    project = Project(api, owner, number, apply)
+    project = Project(api, owner, number, apply, app_cards)
     health_item = project.managed.get(HEALTH_KEY, {})
     history = source_history((health_item.get("content") or {}).get("body", ""))
     states = {}
@@ -737,8 +895,13 @@ def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_
     unverified = sum(observed.get(key, old_state) == OPEN and
                      (source_id not in states or states[source_id].state != "ok")
                      for key, source_id, old_state in existing)
+    apps = []
+    if app_cards:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            versions = list(pool.map(lambda r: latest_release(api, r), repos))
+        apps = [app_finding(repo, version, findings, states) for repo, version in zip(repos, versions)]
     counts = Counter()
-    for finding in findings:
+    for finding in findings + apps:
         counts[project.upsert(finding)] += 1
     # Finalize history and publish health only after all finding writes succeeded.
     project.upsert(health_finding(states, findings, history, utc_now(), len(repos), excluded_repos, unverified))
@@ -746,6 +909,12 @@ def synchronize(api, owner, number, apply=False, excluded_repos=(), unsupported_
     status_read_failed = (not project.update_status(overall_status(states, open_count, unverified),
                                                    states, open_count, unverified)) if apply else False
     archived = project.archive_completed()
+    if app_cards and states["repos"].state == "ok":
+        # Cards of repositories that are no longer monitored (archived, deleted, excluded).
+        active = {f"app:{r['full_name']}" for r in repos}
+        archived += project.archive_items([item for key, item in project.managed.items()
+                                           if key.startswith("app:") and key not in active
+                                           and not item.get("isArchived")])
     # Only counts go to public workflow logs; repository names/details stay private.
     print(json.dumps({"mode": "apply" if apply else "preview", "repositories": len(repos),
                       "items": dict(counts), "sources": dict(Counter(s.state for s in states.values())),
@@ -760,12 +929,15 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Write to Project; default is read-only preview")
     parser.add_argument("--exclude-repo", action="append", default=[], metavar="OWNER/REPO",
                         help="Exclude a repository without dismissing its alerts; may be repeated")
+    parser.add_argument("--app-cards", action="store_true",
+                        help="Keep one overview card per repository (version, CI, updates, alerts)")
     parser.add_argument("--unsupported-source", action="append", default=[], metavar="SOURCE_ID",
                         help="Report an unreadable source as unsupported, e.g. OWNER/REPO:code-scanning-alerts; may be repeated")
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("GH_TOKEN"):
         raise RuntimeError("Add the SECURITY_PROJECT_TOKEN secret in the repository Actions settings.")
-    synchronize(GitHub(), args.owner, args.project, args.apply, args.exclude_repo, args.unsupported_source)
+    synchronize(GitHub(), args.owner, args.project, args.apply, args.exclude_repo, args.unsupported_source,
+                args.app_cards)
 
 
 if __name__ == "__main__":
