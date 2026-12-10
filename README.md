@@ -68,16 +68,25 @@ a visible item are already ignored, so archived resolved findings are not
 recreated on the next run. A reopened alert after archival may appear as a new
 card.
 
-At the owner's request, the scheduled workflow excludes the unused
-`ajsem1337/community-plugins` fork, which contains the full catalog of third-party
-plugins, and the deleted `ajsem1337/system-health` repository, whose last findings
-stay in the Project unchanged. The owner's `ajsem1337/system-menu` repository
-remains monitored. Code and secret scanning in the private `obs-setup` and
-`webapp` repositories, and Dependabot PRs in the profile repository (pull
-requests disabled), are marked unsupported. Code scanning and Dependabot alerts
-are also marked unsupported for the upstream forks `ajsem1337/rebox` and
-`ajsem1337/wine-cachyos`, where neither is enabled; their workflows, Dependabot
-PRs and secret scanning stay monitored.
+The scheduled workflow excludes the deleted `ajsem1337/system-health`
+repository, whose last findings stay in the Project unchanged. Code and secret
+scanning in the private `dotfiles`, `obs-setup` and `webapp` repositories are
+marked unsupported (not available on their plan; each runs the Gitleaks workflow
+instead). Code scanning and Dependabot alerts are also marked unsupported for the
+upstream forks `ajsem1337/rebox` and `ajsem1337/wine-cachyos`, where neither is
+enabled; their workflows, Dependabot PRs and secret scanning stay monitored.
+
+## One run at a time
+
+The workflow's concurrency group lets only one sync run at a time. A run started
+outside GitHub Actions is invisible to that group, so `--apply` on a local machine
+is refused unless `--local-apply` is given, and even then only when no run of the
+monitor workflow (`--workflow`) is queued or running. Start syncs with
+`gh workflow run security-project.yml` instead.
+
+Each sync keeps one card per monitor ID: when overlapping writes left copies, the
+oldest card stays and later copies are archived (reported as
+`duplicates_archived` in the public log).
 
 ## Application cards
 
