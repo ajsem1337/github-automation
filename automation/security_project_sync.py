@@ -157,6 +157,8 @@ IGNORED_CONCLUSIONS = {"cancelled", "skipped", "neutral"}
 HEALTH_KEY = "monitor:health"
 APP_KIND, HEALTH_KIND, WORKFLOW_KIND, PR_KIND = "Aplikacja", "Monitor health", "Automation failure", "Dependabot PR"
 DEFAULT_CODEQL_PATH = "dynamic/github-code-scanning/codeql"
+# The scheduled workflow that runs this monitor; checked before a local --apply.
+MONITOR_WORKFLOW = "ajsem1337/github-automation/security-project.yml"
 STATE_MARKER = "security-project-source-state:v1"
 STATUS_MARKER = "<!-- security-project-status:v1 -->"
 ON_TRACK, AT_RISK, OFF_TRACK = "ON_TRACK", "AT_RISK", "OFF_TRACK"
@@ -768,7 +770,7 @@ def health_finding(states, findings, history, completed_at, repo_count, excluded
     return Finding(HEALTH_KEY, "", HEALTH_KIND, "Security monitoring — health", body, state=ACTIVE)
 
 
-def other_runs(api, workflow, own_run_id=""):
+def other_runs(api, workflow=MONITOR_WORKFLOW, own_run_id=""):
     """Runs of the monitor workflow that are queued or running, other than this one."""
     owner_repo, _, file_name = workflow.rpartition("/")
     found = []
@@ -954,8 +956,6 @@ def main():
                         help="Exclude a repository without dismissing its alerts; may be repeated")
     parser.add_argument("--local-apply", action="store_true",
                         help="Allow --apply outside GitHub Actions when no monitor run is queued or running")
-    parser.add_argument("--workflow", default="ajsem1337/github-automation/security-project.yml",
-                        metavar="OWNER/REPO/FILE", help="The scheduled monitor workflow, checked before a local --apply")
     parser.add_argument("--app-cards", action="store_true",
                         help="Keep one overview card per repository (version, CI, updates, alerts)")
     parser.add_argument("--unsupported-source", action="append", default=[], metavar="SOURCE_ID",
@@ -970,7 +970,7 @@ def main():
         if not args.local_apply:
             raise RuntimeError("Run the workflow instead (gh workflow run security-project.yml), "
                                "or add --local-apply to write from this machine.")
-        if other_runs(GitHub(), args.workflow):
+        if other_runs(GitHub()):
             raise RuntimeError("A monitor workflow run is queued or running; no changes made.")
     synchronize(GitHub(), args.owner, args.project, args.apply, args.exclude_repo, args.unsupported_source,
                 args.app_cards)
