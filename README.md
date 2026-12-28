@@ -4,12 +4,12 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/ajsem1337/github-automation/tests.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=F2C9DC&label=CI&labelColor=161B22)](https://github.com/ajsem1337/github-automation/actions/workflows/tests.yml)
 
 Collects dependency updates, security alerts and workflow failures from all my repositories
-and keeps them up to date on a private GitHub Projects board.
+on a private GitHub Projects board.
 
 - New repositories are found automatically.
-- Each finding is one card, closed when its source is resolved and archived after 30 days.
-- A health card shows which sources could not be checked.
-- Every repository gets a card with its version, CI state, updates and alerts.
+- Each finding is one card, closed when it is resolved and archived after 30 days.
+- Each repository has a card with its version, CI state, updates and alerts.
+- A health card shows what could not be checked.
 
 ## Usage
 
@@ -29,12 +29,6 @@ Private repositories also call the reusable [secret check](docs/secret-check.md)
 their Git history with Gitleaks.
 
 Rules, options, and the required board fields: [security monitor](docs/monitor.md).
-
-## Development
-
-```sh
-python3 -B -m unittest discover -s automation -v
-```
 
 ---
 
